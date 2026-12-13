@@ -6,6 +6,20 @@ import (
 	"testing"
 )
 
+// grayYCbCr construye una imagen YCbCr de tamaño wxh con un único tono de gris.
+func grayYCbCr(w, h int, gray uint8) *image.YCbCr {
+	img := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
+	for i := range img.Y {
+		img.Y[i] = gray
+	}
+	for i := range img.Cb {
+		img.Cb[i] = 128 // neutro → no desplaza el tono
+		img.Cr[i] = 128
+	}
+	return img
+}
+
+
 func TestNewFrame(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -204,4 +218,174 @@ func TestResizedFrame_Crop(t *testing.T) {
 	if c.R != 20 || c.G != 20 {
 		t.Errorf("Cropped (0,0) = {R:%d G:%d}, want {R:20 G:20}", c.R, c.G)
 	}
+}
+
+// ─── Tests nuevos: cobertura de image.YCbCr, default y Crop edge-cases ────────
+
+func TestFrameResize_YCbCr(t *testing.T) {
+	t.Run("downscale YCbCr blanco", func(t *testing.T) {
+		// Y=235 ≈ blanco en BT.601; Cb=Cr=128 neutro → RGB ≈ (255,255,255)
+		img := grayYCbCr(20, 20, 235)
+		f, err := New(img)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		rf, err := f.Resize(5, 5, 0.5)
+		if err != nil {
+			t.Fatalf("Resize() error = %v", err)
+		}
+		if rf.Width != 5 || rf.Height != 5 {
+			t.Fatalf("dimensions = %dx%d, want 5x5", rf.Width, rf.Height)
+		}
+		// Todos los pixeles deben ser prácticamente blancos (R,G,B > 200)
+		for y := 0; y < rf.Height; y++ {
+			for x := 0; x < rf.Width; x++ {
+				p := rf.Pixels[y][x]
+				if p.R < 200 || p.G < 200 || p.B < 200 {
+					t.Errorf("pixel (%d,%d) = %+v, expected near-white", x, y, p)
+				}
+			}
+		}
+	})
+
+	t.Run("downscale YCbCr negro", func(t *testing.T) {
+		// Y=16 ≈ negro en BT.601
+		img := grayYCbCr(10, 10, 16)
+		f, _ := New(img)
+		rf, err := f.Resize(2, 2, 0.5)
+		if err != nil {
+			t.Fatalf("Resize() error = %v", err)
+		}
+		for y := 0; y < rf.Height; y++ {
+			for x := 0; x < rf.Width; x++ {
+				p := rf.Pixels[y][x]
+				if p.R > 30 || p.G > 30 || p.B > 30 {
+					t.Errorf("pixel (%d,%d) = %+v, expected near-black", x, y, p)
+				}
+			}
+		}
+	})
+
+	t.Run("upscale YCbCr mantiene alfa en 255", func(t *testing.T) {
+		img := grayYCbCr(4, 4, 128)
+		f, _ := New(img)
+		rf, err := f.Resize(8, 8, 0.5)
+		if err != nil {
+			t.Fatalf("Resize() error = %v", err)
+		}
+		for y := 0; y < rf.Height; y++ {
+			for x := 0; x < rf.Width; x++ {
+				if rf.Pixels[y][x].A != 255 {
+					t.Errorf("pixel (%d,%d) alpha = %d, want 255", x, y, rf.Pixels[y][x].A)
+				}
+			}
+		}
+	})
+
+	t.Run("auto-height con YCbCr", func(t *testing.T) {
+		img := grayYCbCr(40, 20, 128)
+		f, _ := New(img)
+		// targetHeight=0 → se calcula: 10 * (20/40) * 0.5 = 2.5 → 2
+		rf, err := f.Resize(10, 0, 0.5)
+		if err != nil {
+			t.Fatalf("Resize() error = %v", err)
+		}
+		if rf.Width != 10 {
+			t.Errorf("Width = %d, want 10", rf.Width)
+		}
+		if rf.Height < 1 {
+			t.Errorf("Height = %d, want >= 1", rf.Height)
+		}
+	})
+}
+
+func TestFrameResize_DefaultImageType(t *testing.T) {
+	// image.Gray implementa image.Image pero no *RGBA/*NRGBA/*YCbCr
+	// → cae en el case default del switch de tipos
+	img := image.NewGray(image.Rect(0, 0, 10, 10))
+	for y := 0; y < 10; y++ {
+		for x := 0; x < 10; x++ {
+			img.SetGray(x, y, color.Gray{Y: 200})
+		}
+	}
+	f, err := New(img)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	rf, err := f.Resize(5, 5, 0.5)
+	if err != nil {
+		t.Fatalf("Resize() error = %v", err)
+	}
+	if rf.Width != 5 || rf.Height != 5 {
+		t.Fatalf("dimensions = %dx%d, want 5x5", rf.Width, rf.Height)
+	}
+	// image.Gray produce R==G==B, todos deben ser ≈200
+	for y := 0; y < rf.Height; y++ {
+		for x := 0; x < rf.Width; x++ {
+			p := rf.Pixels[y][x]
+			if p.R < 180 {
+				t.Errorf("pixel (%d,%d).R = %d, want >= 180", x, y, p.R)
+			}
+		}
+	}
+}
+
+func TestFrameResize_InvalidDimensions(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 10, 10))
+	f, _ := New(img)
+
+	// fontAspectRatio <= 0 → usa DefaultFontAspectRatio
+	rf, err := f.Resize(10, 5, -1)
+	if err != nil {
+		t.Fatalf("Resize() with negative fontAspect error = %v", err)
+	}
+	if rf.Width != 10 || rf.Height != 5 {
+		t.Errorf("dimensions = %dx%d, want 10x5", rf.Width, rf.Height)
+	}
+}
+
+func TestResizedFrame_Crop_EdgeCases(t *testing.T) {
+	pixels := make([][]color.RGBA, 5)
+	for y := range pixels {
+		pixels[y] = make([]color.RGBA, 5)
+		for x := range pixels[y] {
+			pixels[y][x] = color.RGBA{R: uint8(x), G: uint8(y), B: 0, A: 255}
+		}
+	}
+	rf := &ResizedFrame{Width: 5, Height: 5, Pixels: pixels}
+
+	t.Run("coordenadas negativas se normalizan a 0", func(t *testing.T) {
+		c := rf.Crop(-2, -2, 3, 3)
+		if c.Width != 3 || c.Height != 3 {
+			t.Errorf("dimensions = %dx%d, want 3x3", c.Width, c.Height)
+		}
+	})
+
+	t.Run("recorte que excede el ancho se ajusta", func(t *testing.T) {
+		c := rf.Crop(3, 0, 10, 2) // 3+10 > 5 → w=2
+		if c.Width != 2 {
+			t.Errorf("Width = %d, want 2", c.Width)
+		}
+	})
+
+	t.Run("recorte que excede el alto se ajusta", func(t *testing.T) {
+		c := rf.Crop(0, 3, 2, 10) // 3+10 > 5 → h=2
+		if c.Height != 2 {
+			t.Errorf("Height = %d, want 2", c.Height)
+		}
+	})
+
+	t.Run("dimensiones resultantes cero devuelve el frame original", func(t *testing.T) {
+		c := rf.Crop(5, 5, 0, 0) // w=0, h=0 → devuelve rf
+		if c != rf {
+			t.Error("expected original frame returned on zero-size crop")
+		}
+	})
+
+	t.Run("nil frame devuelve nil", func(t *testing.T) {
+		var nilFrame *ResizedFrame
+		if nilFrame.Crop(0, 0, 1, 1) != nil {
+			t.Error("expected nil for nil receiver")
+		}
+	})
 }

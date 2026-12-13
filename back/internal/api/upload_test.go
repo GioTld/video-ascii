@@ -110,3 +110,53 @@ func TestCORSHeaders(t *testing.T) {
 		t.Errorf("CORS origin = %q, want *", got)
 	}
 }
+
+// ─── Tests nuevos: cobertura adicional de uploadStore ────────────────────────
+
+func TestUploadStore_PutAndGet(t *testing.T) {
+	s := &uploadStore{entries: make(map[string]uploadEntry)}
+	s.put("abc", "/tmp/abc.mp4")
+	path, ok := s.get("abc")
+	if !ok {
+		t.Fatal("get() returned false for existing key")
+	}
+	if path != "/tmp/abc.mp4" {
+		t.Errorf("get() path = %q, want /tmp/abc.mp4", path)
+	}
+}
+
+func TestUploadStore_GetMissing(t *testing.T) {
+	s := &uploadStore{entries: make(map[string]uploadEntry)}
+	_, ok := s.get("does-not-exist")
+	if ok {
+		t.Error("expected false for missing key")
+	}
+}
+
+func TestUploadStore_Remove(t *testing.T) {
+	s := &uploadStore{entries: make(map[string]uploadEntry)}
+	s.put("xyz", "/tmp/xyz.mp4")
+	s.remove("xyz")
+	_, ok := s.get("xyz")
+	if ok {
+		t.Error("entry should have been removed")
+	}
+}
+
+func TestHandleUploadVideo_InvalidExtension(t *testing.T) {
+	srv := NewServer()
+	body := new(bytes.Buffer)
+	mw := multipart.NewWriter(body)
+	fw, _ := mw.CreateFormFile("file", "clip.avi")
+	fw.Write([]byte("fake avi data")) //nolint:errcheck
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/upload/video", body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("got %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+}
+
