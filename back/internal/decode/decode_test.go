@@ -239,3 +239,98 @@ func TestDecodeVideoScaled(t *testing.T) {
 		})
 	}
 }
+
+func TestProbeVideo(t *testing.T) {
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe is required")
+	}
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg is required")
+	}
+
+	tempDir := t.TempDir()
+	videoPath := filepath.Join(tempDir, "sample.mp4")
+
+	// Crear video sintético con stream de video y audio
+	cmd := exec.Command("ffmpeg", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+		"-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+		"-t", "1",
+		"-c:v", "mpeg4",
+		"-c:a", "aac",
+		"-y", videoPath,
+	)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create fixture video: %v: %s", err, output)
+	}
+
+	meta, err := ProbeVideo(videoPath)
+	if err != nil {
+		t.Fatalf("ProbeVideo failed: %v", err)
+	}
+	if meta.Width != 320 || meta.Height != 180 {
+		t.Errorf("got dimensions %dx%d, want 320x180", meta.Width, meta.Height)
+	}
+	if meta.FPS < 24.9 || meta.FPS > 25.1 {
+		t.Errorf("got FPS %f, want ~25.0", meta.FPS)
+	}
+	if !meta.HasAudio {
+		t.Errorf("expected HasAudio to be true")
+	}
+
+	// Archivo inexistente debe fallar
+	_, err = ProbeVideo(filepath.Join(tempDir, "nonexistent.mp4"))
+	if err == nil {
+		t.Errorf("expected error for nonexistent file")
+	}
+}
+
+func TestLoadSubtitles(t *testing.T) {
+	tempDir := t.TempDir()
+	videoPath := filepath.Join(tempDir, "movie.mp4")
+	srtPath := filepath.Join(tempDir, "movie.srt")
+	customSrt := filepath.Join(tempDir, "custom.srt")
+
+	srtContent := "1\n00:00:01,000 --> 00:00:04,000\nHello World\n\n"
+	if err := os.WriteFile(srtPath, []byte(srtContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customSrt, []byte(srtContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Explicit subFlag
+	entries, err := LoadSubtitles(videoPath, customSrt)
+	if err != nil {
+		t.Fatalf("LoadSubtitles(customSrt) error: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Text != "Hello World" {
+		t.Errorf("expected 1 entry with 'Hello World', got %+v", entries)
+	}
+
+	// 2. Error con subFlag inexistente
+	_, err = LoadSubtitles(videoPath, filepath.Join(tempDir, "missing.srt"))
+	if err == nil {
+		t.Errorf("expected error for missing subFlag")
+	}
+
+	// 3. Fallback a mismo nombre video.srt
+	entries, err = LoadSubtitles(videoPath, "")
+	if err != nil {
+		t.Fatalf("LoadSubtitles(auto) error: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("expected 1 auto-loaded entry, got %d", len(entries))
+	}
+
+	// 4. Sin subtítulos disponibles
+	otherVideo := filepath.Join(tempDir, "other.mp4")
+	entries, err = LoadSubtitles(otherVideo, "")
+	if err != nil {
+		t.Fatalf("LoadSubtitles(none) error: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("expected 0 entries, got %d", len(entries))
+	}
+}
+

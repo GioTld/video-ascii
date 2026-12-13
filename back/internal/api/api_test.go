@@ -131,6 +131,87 @@ func TestServer_RenderImage(t *testing.T) {
 			t.Errorf("got status %d, want %d", rec.Code, http.StatusBadRequest)
 		}
 	})
+
+	t.Run("invalid height query param", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/render/image?width=10&height=-1", bytes.NewReader(pngData))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("got status %d, want %d", rec.Code, http.StatusBadRequest)
+		}
+	})
+
+	t.Run("invalid image body returns 400", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/render/image?width=10", bytes.NewReader([]byte("not an image")))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("got status %d, want %d", rec.Code, http.StatusBadRequest)
+		}
+	})
+
+	t.Run("multipart without image or file field returns 400", func(t *testing.T) {
+		body := new(bytes.Buffer)
+		mw := multipart.NewWriter(body)
+		mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/render/image?width=10", body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("got status %d, want %d", rec.Code, http.StatusBadRequest)
+		}
+	})
+
+	t.Run("hd modes, fit modes and 256 color mode", func(t *testing.T) {
+		queries := []string{
+			"/render/image?width=10&height=6&hd_mode=half&fit_mode=cover&color=true&color_mode=256",
+			"/render/image?width=10&height=6&hd_mode=braille&fit_mode=contain&color=1&color-mode=256",
+		}
+		for _, q := range queries {
+			req := httptest.NewRequest(http.MethodPost, q, bytes.NewReader(pngData))
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: got status %d, want %d: %s", q, rec.Code, http.StatusOK, rec.Body.String())
+			}
+			if !bytes.Contains(rec.Body.Bytes(), []byte("\033[38;5;")) {
+				t.Errorf("%s: expected 256-color escape sequence", q)
+			}
+		}
+	})
 }
+
+func TestServer_RenderVideo_ValidationErrors(t *testing.T) {
+	srv := NewServer()
+
+	cases := []struct {
+		name       string
+		method     string
+		url        string
+		wantStatus int
+	}{
+		{"wrong method", http.MethodPost, "/render/video?path=a.mp4", http.StatusMethodNotAllowed},
+		{"missing id and path", http.MethodGet, "/render/video", http.StatusBadRequest},
+		{"unknown upload id", http.MethodGet, "/render/video?id=missing-id", http.StatusNotFound},
+		{"non-mp4 extension", http.MethodGet, "/render/video?path=clip.avi", http.StatusBadRequest},
+		{"invalid width", http.MethodGet, "/render/video?path=clip.mp4&width=abc", http.StatusBadRequest},
+		{"invalid height", http.MethodGet, "/render/video?path=clip.mp4&height=-2", http.StatusBadRequest},
+		{"invalid filter", http.MethodGet, "/render/video?path=clip.mp4&filter=bogus", http.StatusBadRequest},
+		{"nonexistent mp4 file", http.MethodGet, "/render/video?path=/tmp/no-such-video-12345.mp4", http.StatusBadRequest},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.url, nil)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Errorf("got status %d, want %d (body: %q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		})
+	}
+}
+
 
 
