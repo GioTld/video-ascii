@@ -49,22 +49,54 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/upload/video", s.handleUploadVideo)
 }
 
-// ServeHTTP implements http.Handler and adds CORS headers for browser clients.
+type renderParams struct {
+	width     int
+	height    int
+	colorMode render.ColorMode
+	hdMode    ascii.HDMode
+	fitMode   frame.FitMode
+	filterFn  filter.Func
+	conv      *ascii.Converter
+}
+
+func parseRenderParams(r *http.Request) (renderParams, int, string) {
+	width := parseIntParam(r, "width", 80)
+	if width <= 0 {
+		return renderParams{}, http.StatusBadRequest, "invalid width parameter"
+	}
+	height := parseIntParam(r, "height", 0)
+	if height < 0 {
+		return renderParams{}, http.StatusBadRequest, "invalid height parameter"
+	}
+	filterFn, err := filter.Parse(r.URL.Query().Get("filter"))
+	if err != nil {
+		return renderParams{}, http.StatusBadRequest, fmt.Sprintf("invalid filter parameter: %v", err)
+	}
+	conv, err := ascii.NewConverter(r.URL.Query().Get("ramp"))
+	if err != nil {
+		return renderParams{}, http.StatusInternalServerError, fmt.Sprintf("failed to initialize ascii converter: %v", err)
+	}
+	return renderParams{
+		width:     width,
+		height:    height,
+		colorMode: parseColorModeParam(r),
+		hdMode:    parseHDModeParam(r),
+		fitMode:   parseFitModeParam(r),
+		filterFn:  filterFn,
+		conv:      conv,
+	}, 0, ""
+}
+
+// handleRenderImage decodes a POSTed image and responds with plain or ANSI ASCII art.
 func (s *Server) handleRenderImage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	width := parseIntParam(r, "width", 80)
-	if width <= 0 {
-		http.Error(w, "invalid width parameter", http.StatusBadRequest)
-		return
-	}
-
-	height := parseIntParam(r, "height", 0)
-	if height < 0 {
-		http.Error(w, "invalid height parameter", http.StatusBadRequest)
+	params, errStatus, errMsg := parseRenderParams(r)
+	if errStatus != 0 {
+		http.Error(w, errMsg, errStatus)
 		return
 	}
 
@@ -83,44 +115,47 @@ func (s *Server) handleRenderImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hdMode := parseHDModeParam(r)
-	fitMode := parseFitModeParam(r)
-	resized, err := resizeForRender(frm, width, height, hdMode, fitMode)
+	resized, err := resizeForRender(frm, params.width, params.height, params.hdMode, params.fitMode)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to resize image: %v", err), http.StatusBadRequest)
 		return
 	}
-
-	filterParam := r.URL.Query().Get("filter")
-	filterFn, err := filter.Parse(filterParam)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid filter parameter: %v", err), http.StatusBadRequest)
-		return
-	}
-	if filterFn != nil {
-		resized = filterFn(resized)
+	if params.filterFn != nil {
+		resized = params.filterFn(resized)
 	}
 
-	ramp := r.URL.Query().Get("ramp")
-	colorMode := parseColorModeParam(r)
-
-	conv, err := ascii.NewConverter(ramp)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to initialize ascii converter: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	charFrame, err := conv.ConvertFrameHD(resized, hdMode)
+	charFrame, err := params.conv.ConvertFrameHD(resized, params.hdMode)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("failed to convert frame to ascii: %v", err), http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	if err := render.RenderImage(w, charFrame, colorMode); err != nil {
+	if err := render.RenderImage(w, charFrame, params.colorMode); err != nil {
 		http.Error(w, fmt.Sprintf("failed to render output: %v", err), http.StatusInternalServerError)
 		return
 	}
+}
+
+func resolveVideoSource(r *http.Request) (string, int, string) {
+	var videoPath string
+	if id := r.URL.Query().Get("id"); id != "" {
+		p, ok := store.get(id)
+		if !ok {
+			return "", http.StatusNotFound, "upload not found or expired"
+		}
+		videoPath = p
+	} else {
+		videoPath = r.URL.Query().Get("path")
+		if videoPath == "" {
+			return "", http.StatusBadRequest, "missing 'id' or 'path' query parameter"
+		}
+	}
+
+	if strings.ToLower(filepath.Ext(videoPath)) != ".mp4" {
+		return "", http.StatusBadRequest, "only .mp4 files are supported"
+	}
+	return videoPath, 0, ""
 }
 
 // handleRenderVideo acepta la ruta de un MP4 por query param y responde con
@@ -132,46 +167,15 @@ func (s *Server) handleRenderVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var videoPath string
-	if id := r.URL.Query().Get("id"); id != "" {
-		p, ok := store.get(id)
-		if !ok {
-			http.Error(w, "upload not found or expired", http.StatusNotFound)
-			return
-		}
-		videoPath = p
-	} else {
-		videoPath = r.URL.Query().Get("path")
-		if videoPath == "" {
-			http.Error(w, "missing 'id' or 'path' query parameter", http.StatusBadRequest)
-			return
-		}
-	}
-
-	if strings.ToLower(filepath.Ext(videoPath)) != ".mp4" {
-		http.Error(w, "only .mp4 files are supported", http.StatusBadRequest)
+	videoPath, errStatus, errMsg := resolveVideoSource(r)
+	if errStatus != 0 {
+		http.Error(w, errMsg, errStatus)
 		return
 	}
 
-	width := parseIntParam(r, "width", 80)
-	if width <= 0 {
-		http.Error(w, "invalid width parameter", http.StatusBadRequest)
-		return
-	}
-	height := parseIntParam(r, "height", 0)
-	if height < 0 {
-		http.Error(w, "invalid height parameter", http.StatusBadRequest)
-		return
-	}
-	colorMode := parseColorModeParam(r)
-	hdMode := parseHDModeParam(r)
-	fitMode := parseFitModeParam(r)
-
-	ramp := r.URL.Query().Get("ramp")
-	filterParam := r.URL.Query().Get("filter")
-	filterFn, err := filter.Parse(filterParam)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("invalid filter parameter: %v", err), http.StatusBadRequest)
+	params, errStatus, errMsg := parseRenderParams(r)
+	if errStatus != 0 {
+		http.Error(w, errMsg, errStatus)
 		return
 	}
 
@@ -187,12 +191,6 @@ func (s *Server) handleRenderVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conv, err := ascii.NewConverter(ramp)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to initialize ascii converter: %v", err), http.StatusInternalServerError)
-		return
-	}
-
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -204,21 +202,30 @@ func (s *Server) handleRenderVideo(w http.ResponseWriter, r *http.Request) {
 		close(cancel)
 	}()
 
-	decodeWidth, decodeHeight := width, height
-	if hdMode == ascii.HDModeBraille {
-		decodeWidth *= 2
-		decodeHeight *= 4
-	} else if hdMode == ascii.HDModeHalfBlock {
-		decodeHeight *= 2
-	}
+	decodeW, decodeH := computeDecodeBounds(params.width, params.height, params.hdMode, meta)
+	rawFrames, _ := decode.DecodeVideoScaled(videoPath, decodeW, decodeH, cancel)
+	streamVideoFrames(w, flusher, r, rawFrames, params, meta.FPS)
+}
+
+func computeDecodeBounds(width, height int, hdMode ascii.HDMode, meta decode.VideoMeta) (int, int) {
+	_, wScale, hScale := hdGridScale(hdMode)
+	decodeWidth := width * wScale
+	decodeHeight := height * hScale
 	if decodeHeight == 0 {
 		decodeHeight = meta.Height
 	}
-	decodeWidth = min(meta.Width, decodeWidth*4)
-	decodeHeight = min(meta.Height, decodeHeight*4)
-	rawFrames, _ := decode.DecodeVideoScaled(videoPath, decodeWidth, decodeHeight, cancel)
+	return min(meta.Width, decodeWidth*4), min(meta.Height, decodeHeight*4)
+}
 
-	frameDuration := time.Duration(float64(time.Second) / meta.FPS)
+func streamVideoFrames(
+	w io.Writer,
+	flusher http.Flusher,
+	r *http.Request,
+	rawFrames <-chan *frame.Frame,
+	params renderParams,
+	fps float64,
+) {
+	frameDuration := time.Duration(float64(time.Second) / fps)
 	var streamStart time.Time
 	var frameIndex int64
 
@@ -234,42 +241,70 @@ func (s *Server) handleRenderVideo(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		resized, err := resizeForRender(rawFrame, width, height, hdMode, fitMode)
-		if err != nil {
-			continue
-		}
-		if filterFn != nil {
-			resized = filterFn(resized)
-		}
-		charFrame, err := conv.ConvertFrameHD(resized, hdMode)
-		if err != nil {
+
+		lines, ok := renderVideoFrame(rawFrame, params)
+		if !ok {
 			continue
 		}
 
-		lines := render.FormatFrameANSI(charFrame, colorMode)
 		if streamStart.IsZero() {
 			streamStart = time.Now()
 			frameIndex = 1
-		} else {
-			if !time.Now().Before(deadline.Add(frameDuration)) {
-				continue
-			}
-			if wait := time.Until(deadline); wait > 0 {
-				select {
-				case <-time.After(wait):
-				case <-r.Context().Done():
-					return
-				}
-			}
+		} else if !waitFrameDeadline(r, deadline, frameDuration) {
+			return
 		}
 
-		// Formato SSE: "data: <línea>\n" por cada línea, separado por "\n\n".
-		fmt.Fprint(w, "event: frame\n")
-		for _, line := range lines {
-			fmt.Fprintf(w, "data: %s\n", line)
+		writeSSEFrame(w, flusher, lines)
+	}
+}
+
+func renderVideoFrame(rawFrame *frame.Frame, params renderParams) ([]string, bool) {
+	resized, err := resizeForRender(rawFrame, params.width, params.height, params.hdMode, params.fitMode)
+	if err != nil {
+		return nil, false
+	}
+	if params.filterFn != nil {
+		resized = params.filterFn(resized)
+	}
+	charFrame, err := params.conv.ConvertFrameHD(resized, params.hdMode)
+	if err != nil {
+		return nil, false
+	}
+	return render.FormatFrameANSI(charFrame, params.colorMode), true
+}
+
+func waitFrameDeadline(r *http.Request, deadline time.Time, frameDuration time.Duration) bool {
+	if !time.Now().Before(deadline.Add(frameDuration)) {
+		return true
+	}
+	if wait := time.Until(deadline); wait > 0 {
+		select {
+		case <-time.After(wait):
+		case <-r.Context().Done():
+			return false
 		}
-		fmt.Fprint(w, "\n")
-		flusher.Flush()
+	}
+	return true
+}
+
+func writeSSEFrame(w io.Writer, flusher http.Flusher, lines []string) {
+	// Formato SSE: "data: <línea>\n" por cada línea, separado por "\n\n".
+	fmt.Fprint(w, "event: frame\n")
+	for _, line := range lines {
+		fmt.Fprintf(w, "data: %s\n", line)
+	}
+	fmt.Fprint(w, "\n")
+	flusher.Flush()
+}
+
+func hdGridScale(hdMode ascii.HDMode) (fontRatio float64, widthScale, heightScale int) {
+	switch hdMode {
+	case ascii.HDModeHalfBlock:
+		return 1.0, 1, 2
+	case ascii.HDModeBraille:
+		return 2.0, 2, 4
+	default:
+		return 0.5, 1, 1
 	}
 }
 
@@ -307,25 +342,26 @@ func parseFitModeParam(r *http.Request) frame.FitMode {
 }
 
 func resizeForRender(src *frame.Frame, width, height int, hdMode ascii.HDMode, fitMode frame.FitMode) (*frame.ResizedFrame, error) {
-	fontRatio := 0.5
-	if hdMode == ascii.HDModeHalfBlock {
-		fontRatio = 1.0
-	} else if hdMode == ascii.HDModeBraille {
-		fontRatio = 2.0
-	}
-	if hdMode == ascii.HDModeBraille {
-		width *= 2
-	}
-	if hdMode == ascii.HDModeHalfBlock {
-		height *= 2
-	} else if hdMode == ascii.HDModeBraille {
-		height *= 4
-	}
+	fontRatio, wScale, hScale := hdGridScale(hdMode)
+	width *= wScale
+	height *= hScale
 	if height == 0 {
 		return src.Resize(width, 0, fontRatio)
 	}
 
-	sourceAspect := float64(src.Height) / float64(src.Width) * fontRatio
+	targetW, targetH := computeFittedDimensions(src.Width, src.Height, width, height, fontRatio, fitMode)
+	resized, err := src.Resize(targetW, targetH, fontRatio)
+	if err != nil {
+		return nil, err
+	}
+	if fitMode == frame.FitModeCover {
+		return resized.Crop((targetW-width)/2, (targetH-height)/2, width, height), nil
+	}
+	return resized, nil
+}
+
+func computeFittedDimensions(srcW, srcH, width, height int, fontRatio float64, fitMode frame.FitMode) (int, int) {
+	sourceAspect := float64(srcH) / float64(srcW) * fontRatio
 	targetAspect := float64(height) / float64(width)
 	var targetW, targetH int
 	if fitMode == frame.FitModeCover {
@@ -343,16 +379,7 @@ func resizeForRender(src *frame.Frame, width, height int, hdMode ascii.HDMode, f
 		targetW = width
 		targetH = int(math.Floor(float64(width) * sourceAspect))
 	}
-	targetW = max(targetW, 1)
-	targetH = max(targetH, 1)
-	resized, err := src.Resize(targetW, targetH, fontRatio)
-	if err != nil {
-		return nil, err
-	}
-	if fitMode == frame.FitModeCover {
-		return resized.Crop((targetW-width)/2, (targetH-height)/2, width, height), nil
-	}
-	return resized, nil
+	return max(targetW, 1), max(targetH, 1)
 }
 
 // parseIntParam lee un parámetro entero de la query string; si falta o es
