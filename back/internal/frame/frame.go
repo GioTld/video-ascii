@@ -58,7 +58,6 @@ func (f *Frame) Resize(targetWidth, targetHeight int, fontAspectRatio float64) (
 		}
 	}
 	bounds := f.Image.Bounds()
-	minX, minY := bounds.Min.X, bounds.Min.Y
 	pixels := make([][]color.RGBA, targetHeight)
 	storage := make([]color.RGBA, targetHeight*targetWidth)
 	for y := 0; y < targetHeight; y++ {
@@ -73,88 +72,17 @@ func (f *Frame) Resize(targetWidth, targetHeight int, fontAspectRatio float64) (
 		resizePackedRGBA(img.Pix, img.Stride, pixels, targetWidth, targetHeight, f.Width, f.Height)
 
 	case *image.YCbCr:
-		for y := 0; y < targetHeight; y++ {
-			startY := minY + (y * f.Height / targetHeight)
-			endY := minY + ((y + 1) * f.Height / targetHeight)
-			if endY <= startY {
-				endY = startY + 1
-			}
-			for x := 0; x < targetWidth; x++ {
-				startX := minX + (x * f.Width / targetWidth)
-				endX := minX + ((x + 1) * f.Width / targetWidth)
-				if endX <= startX {
-					endX = startX + 1
-				}
-				var rSum, gSum, bSum uint64
-				var count uint64
-				for cy := startY; cy < endY; cy++ {
-					for cx := startX; cx < endX; cx++ {
-						c := img.YCbCrAt(cx, cy)
-						r, g, b := color.YCbCrToRGB(c.Y, c.Cb, c.Cr)
-						rSum += uint64(r)
-						gSum += uint64(g)
-						bSum += uint64(b)
-						count++
-					}
-				}
-				if count == 0 {
-					c := img.YCbCrAt(startX, startY)
-					r, g, b := color.YCbCrToRGB(c.Y, c.Cb, c.Cr)
-					rSum = uint64(r)
-					gSum = uint64(g)
-					bSum = uint64(b)
-					count = 1
-				}
-				pixels[y][x] = color.RGBA{
-					R: uint8(rSum / count),
-					G: uint8(gSum / count),
-					B: uint8(bSum / count),
-					A: 255,
-				}
-			}
-		}
+		resizeSampled(pixels, bounds, targetWidth, targetHeight, f.Width, f.Height, func(cx, cy int) (uint8, uint8, uint8, uint8) {
+			c := img.YCbCrAt(cx, cy)
+			r, g, b := color.YCbCrToRGB(c.Y, c.Cb, c.Cr)
+			return r, g, b, 255
+		})
 
 	default:
-		for y := 0; y < targetHeight; y++ {
-			startY := minY + (y * f.Height / targetHeight)
-			endY := minY + ((y + 1) * f.Height / targetHeight)
-			if endY <= startY {
-				endY = startY + 1
-			}
-			for x := 0; x < targetWidth; x++ {
-				startX := minX + (x * f.Width / targetWidth)
-				endX := minX + ((x + 1) * f.Width / targetWidth)
-				if endX <= startX {
-					endX = startX + 1
-				}
-				var rSum, gSum, bSum, aSum uint64
-				var count uint64
-				for cy := startY; cy < endY; cy++ {
-					for cx := startX; cx < endX; cx++ {
-						r, g, b, a := f.Image.At(cx, cy).RGBA()
-						rSum += uint64(r >> 8)
-						gSum += uint64(g >> 8)
-						bSum += uint64(b >> 8)
-						aSum += uint64(a >> 8)
-						count++
-					}
-				}
-				if count == 0 {
-					r, g, b, a := f.Image.At(startX, startY).RGBA()
-					rSum = uint64(r >> 8)
-					gSum = uint64(g >> 8)
-					bSum = uint64(b >> 8)
-					aSum = uint64(a >> 8)
-					count = 1
-				}
-				pixels[y][x] = color.RGBA{
-					R: uint8(rSum / count),
-					G: uint8(gSum / count),
-					B: uint8(bSum / count),
-					A: uint8(aSum / count),
-				}
-			}
-		}
+		resizeSampled(pixels, bounds, targetWidth, targetHeight, f.Width, f.Height, func(cx, cy int) (uint8, uint8, uint8, uint8) {
+			r, g, b, a := f.Image.At(cx, cy).RGBA()
+			return uint8(r >> 8), uint8(g >> 8), uint8(b >> 8), uint8(a >> 8)
+		})
 	}
 
 	return &ResizedFrame{
@@ -162,6 +90,42 @@ func (f *Frame) Resize(targetWidth, targetHeight int, fontAspectRatio float64) (
 		Height: targetHeight,
 		Pixels: pixels,
 	}, nil
+}
+
+// resizeSampled promedia bloques de píxeles en la grilla destino usando un lector por píxel.
+func resizeSampled(
+	pixels [][]color.RGBA,
+	bounds image.Rectangle,
+	targetWidth, targetHeight, sourceWidth, sourceHeight int,
+	sampleAt func(x, y int) (r, g, b, a uint8),
+) {
+	minX, minY := bounds.Min.X, bounds.Min.Y
+	for y := 0; y < targetHeight; y++ {
+		startY := minY + (y * sourceHeight / targetHeight)
+		endY := max(minY+((y+1)*sourceHeight/targetHeight), startY+1)
+		for x := 0; x < targetWidth; x++ {
+			startX := minX + (x * sourceWidth / targetWidth)
+			endX := max(minX+((x+1)*sourceWidth/targetWidth), startX+1)
+
+			var rSum, gSum, bSum, aSum uint64
+			for cy := startY; cy < endY; cy++ {
+				for cx := startX; cx < endX; cx++ {
+					r, g, b, a := sampleAt(cx, cy)
+					rSum += uint64(r)
+					gSum += uint64(g)
+					bSum += uint64(b)
+					aSum += uint64(a)
+				}
+			}
+			count := uint64(endY-startY) * uint64(endX-startX)
+			pixels[y][x] = color.RGBA{
+				R: uint8(rSum / count),
+				G: uint8(gSum / count),
+				B: uint8(bSum / count),
+				A: uint8(aSum / count),
+			}
+		}
+	}
 }
 
 func resizePackedRGBA(pix []byte, stride int, pixels [][]color.RGBA, targetWidth, targetHeight, sourceWidth, sourceHeight int) {

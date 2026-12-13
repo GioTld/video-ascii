@@ -131,22 +131,6 @@ const (
 	HDModeBraille HDMode = "braille"
 )
 
-// avgColor promedia una lista de colores RGBA.
-func avgColor(colors []color.RGBA) color.RGBA {
-	if len(colors) == 0 {
-		return color.RGBA{}
-	}
-	var rSum, gSum, bSum, aSum int
-	for _, c := range colors {
-		rSum += int(c.R)
-		gSum += int(c.G)
-		bSum += int(c.B)
-		aSum += int(c.A)
-	}
-	n := len(colors)
-	return color.RGBA{R: uint8(rSum / n), G: uint8(gSum / n), B: uint8(bSum / n), A: uint8(aSum / n)}
-}
-
 // convertHalfBlock genera un CharFrame usando bloques ▀ para representar dos filas
 // de píxeles por celda de terminal. El primer plano corresponde a la fila par (top)
 // y el fondo a la fila impar (bottom).
