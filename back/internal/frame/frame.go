@@ -34,7 +34,7 @@ func New(img image.Image) (*Frame, error) {
 type ResizedFrame struct {
 	Width  int
 	Height int
-	Pixels [][]color.Color
+	Pixels [][]color.RGBA
 }
 
 // Resize reduce el frame a un grid de targetWidth por targetHeight celdas.
@@ -59,50 +59,182 @@ func (f *Frame) Resize(targetWidth, targetHeight int, fontAspectRatio float64) (
 	}
 	bounds := f.Image.Bounds()
 	minX, minY := bounds.Min.X, bounds.Min.Y
-	pixels := make([][]color.Color, targetHeight)
+	pixels := make([][]color.RGBA, targetHeight)
+	storage := make([]color.RGBA, targetHeight*targetWidth)
 	for y := 0; y < targetHeight; y++ {
-		pixels[y] = make([]color.Color, targetWidth)
-		startY := minY + (y * f.Height / targetHeight)
-		endY := minY + ((y + 1) * f.Height / targetHeight)
-		if endY <= startY {
-			endY = startY + 1
-		}
-		for x := 0; x < targetWidth; x++ {
-			startX := minX + (x * f.Width / targetWidth)
-			endX := minX + ((x + 1) * f.Width / targetWidth)
-			if endX <= startX {
-				endX = startX + 1
+		pixels[y] = storage[y*targetWidth : (y+1)*targetWidth]
+	}
+
+	switch img := f.Image.(type) {
+	case *image.RGBA:
+		resizePackedRGBA(img.Pix, img.Stride, pixels, targetWidth, targetHeight, f.Width, f.Height)
+
+	case *image.NRGBA:
+		resizePackedRGBA(img.Pix, img.Stride, pixels, targetWidth, targetHeight, f.Width, f.Height)
+
+	case *image.YCbCr:
+		for y := 0; y < targetHeight; y++ {
+			startY := minY + (y * f.Height / targetHeight)
+			endY := minY + ((y + 1) * f.Height / targetHeight)
+			if endY <= startY {
+				endY = startY + 1
 			}
-			var rSum, gSum, bSum, aSum uint64
-			var count uint64
-			for cy := startY; cy < endY; cy++ {
-				for cx := startX; cx < endX; cx++ {
-					r, g, b, a := f.Image.At(cx, cy).RGBA()
-					rSum += uint64(r >> 8)
-					gSum += uint64(g >> 8)
-					bSum += uint64(b >> 8)
-					aSum += uint64(a >> 8)
-					count++
+			for x := 0; x < targetWidth; x++ {
+				startX := minX + (x * f.Width / targetWidth)
+				endX := minX + ((x + 1) * f.Width / targetWidth)
+				if endX <= startX {
+					endX = startX + 1
+				}
+				var rSum, gSum, bSum uint64
+				var count uint64
+				for cy := startY; cy < endY; cy++ {
+					for cx := startX; cx < endX; cx++ {
+						c := img.YCbCrAt(cx, cy)
+						r, g, b := color.YCbCrToRGB(c.Y, c.Cb, c.Cr)
+						rSum += uint64(r)
+						gSum += uint64(g)
+						bSum += uint64(b)
+						count++
+					}
+				}
+				if count == 0 {
+					c := img.YCbCrAt(startX, startY)
+					r, g, b := color.YCbCrToRGB(c.Y, c.Cb, c.Cr)
+					rSum = uint64(r)
+					gSum = uint64(g)
+					bSum = uint64(b)
+					count = 1
+				}
+				pixels[y][x] = color.RGBA{
+					R: uint8(rSum / count),
+					G: uint8(gSum / count),
+					B: uint8(bSum / count),
+					A: 255,
 				}
 			}
-			if count == 0 {
-				r, g, b, a := f.Image.At(startX, startY).RGBA()
-				rSum = uint64(r >> 8)
-				gSum = uint64(g >> 8)
-				bSum = uint64(b >> 8)
-				aSum = uint64(a >> 8)
-				count = 1
+		}
+
+	default:
+		for y := 0; y < targetHeight; y++ {
+			startY := minY + (y * f.Height / targetHeight)
+			endY := minY + ((y + 1) * f.Height / targetHeight)
+			if endY <= startY {
+				endY = startY + 1
 			}
-			avgR := uint8(rSum / count)
-			avgG := uint8(gSum / count)
-			avgB := uint8(bSum / count)
-			avgA := uint8(aSum / count)
-			pixels[y][x] = color.RGBA{R: avgR, G: avgG, B: avgB, A: avgA}
+			for x := 0; x < targetWidth; x++ {
+				startX := minX + (x * f.Width / targetWidth)
+				endX := minX + ((x + 1) * f.Width / targetWidth)
+				if endX <= startX {
+					endX = startX + 1
+				}
+				var rSum, gSum, bSum, aSum uint64
+				var count uint64
+				for cy := startY; cy < endY; cy++ {
+					for cx := startX; cx < endX; cx++ {
+						r, g, b, a := f.Image.At(cx, cy).RGBA()
+						rSum += uint64(r >> 8)
+						gSum += uint64(g >> 8)
+						bSum += uint64(b >> 8)
+						aSum += uint64(a >> 8)
+						count++
+					}
+				}
+				if count == 0 {
+					r, g, b, a := f.Image.At(startX, startY).RGBA()
+					rSum = uint64(r >> 8)
+					gSum = uint64(g >> 8)
+					bSum = uint64(b >> 8)
+					aSum = uint64(a >> 8)
+					count = 1
+				}
+				pixels[y][x] = color.RGBA{
+					R: uint8(rSum / count),
+					G: uint8(gSum / count),
+					B: uint8(bSum / count),
+					A: uint8(aSum / count),
+				}
+			}
 		}
 	}
+
 	return &ResizedFrame{
 		Width:  targetWidth,
 		Height: targetHeight,
 		Pixels: pixels,
 	}, nil
+}
+
+func resizePackedRGBA(pix []byte, stride int, pixels [][]color.RGBA, targetWidth, targetHeight, sourceWidth, sourceHeight int) {
+	for y := 0; y < targetHeight; y++ {
+		startY := y * sourceHeight / targetHeight
+		endY := max((y+1)*sourceHeight/targetHeight, startY+1)
+		for x := 0; x < targetWidth; x++ {
+			startX := x * sourceWidth / targetWidth
+			endX := max((x+1)*sourceWidth/targetWidth, startX+1)
+			var rSum, gSum, bSum, aSum uint64
+			startByte := startX * 4
+			endByte := endX * 4
+			for cy := startY; cy < endY; cy++ {
+				rowStart := cy*stride + startByte
+				row := pix[rowStart : cy*stride+endByte]
+				for len(row) >= 4 {
+					rSum += uint64(row[0])
+					gSum += uint64(row[1])
+					bSum += uint64(row[2])
+					aSum += uint64(row[3])
+					row = row[4:]
+				}
+			}
+			count := uint64(endY-startY) * uint64(endX-startX)
+			pixels[y][x] = color.RGBA{
+				R: uint8(rSum / count),
+				G: uint8(gSum / count),
+				B: uint8(bSum / count),
+				A: uint8(aSum / count),
+			}
+		}
+	}
+}
+
+// FitMode define cómo se ajusta una imagen a las dimensiones del contenedor de la terminal.
+type FitMode string
+
+const (
+	// FitModeContain escala la imagen para que quepa completamente en la pantalla (Letterbox).
+	FitModeContain FitMode = "contain"
+	// FitModeCover escala la imagen para llenar toda la pantalla, recortando bordes sobrantes (Zoom to Fill).
+	FitModeCover FitMode = "cover"
+)
+
+// Crop recorta un sub-rectángulo del ResizedFrame a partir de (x, y) de dimensiones w x h.
+func (rf *ResizedFrame) Crop(x, y, w, h int) *ResizedFrame {
+	if rf == nil {
+		return nil
+	}
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	if x+w > rf.Width {
+		w = rf.Width - x
+	}
+	if y+h > rf.Height {
+		h = rf.Height - y
+	}
+	if w <= 0 || h <= 0 {
+		return rf
+	}
+	cropped := make([][]color.RGBA, h)
+	cropStorage := make([]color.RGBA, h*w)
+	for cy := 0; cy < h; cy++ {
+		cropped[cy] = cropStorage[cy*w : (cy+1)*w]
+		copy(cropped[cy], rf.Pixels[y+cy][x:x+w])
+	}
+	return &ResizedFrame{
+		Width:  w,
+		Height: h,
+		Pixels: cropped,
+	}
 }
